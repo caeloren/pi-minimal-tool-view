@@ -4,8 +4,8 @@
 
 `@caeloren/pi-minimal-tool-view` provides compact collapsed views for Pi Agent tool calls while preserving Pi's downstream, normally native, expanded views.
 
-Version: **0.4.6**  
-Requires **Pi Agent 1.5.0 or later**.
+Version: **0.4.7**  
+Requires **Pi Agent 1.6.0 or later**.
 
 Supported tool names:
 
