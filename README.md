@@ -158,6 +158,5 @@ pi uninstall git:github.com/caeloren/pi-minimal-tool-view
 - Licensed under the Sustainable Use License 1.0 (`SUL-1.0`). See [LICENSE](LICENSE).
 
 
-https://github.com/user-attachments/assets/cbce3545-be8c-4e9f-b59d-d338b180e59f
-
+https://github.com/user-attachments/assets/49af2541-6c14-4e51-a4ae-2e7ea139778c
 
