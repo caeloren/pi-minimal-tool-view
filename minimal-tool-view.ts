@@ -112,11 +112,16 @@ class MinimalSelfShellLineComponent implements Component {
 		const bgSample = this.bgFn("test");
 		if (this.cache && this.cache.width === width && this.cache.bgSample === bgSample) return this.cache.lines;
 		const safeWidth = Math.floor(width);
-		const paddingX = Math.min(this.paddingX, Math.max(0, Math.floor((safeWidth - 1) / 2)));
-		const contentWidth = Math.max(1, safeWidth - paddingX * 2);
-		const content = renderSingleLine(this.text, contentWidth)[0] ?? " ".repeat(contentWidth);
-		const fullLine = `${" ".repeat(paddingX)}${content}${" ".repeat(paddingX)}`;
 		const blankLine = " ".repeat(safeWidth);
+		// Frame the line as Pi's Box frames other rows: the left padding stays, the content keeps at least one column,
+		// and the line is filled to the width. Where the padding and one column do not fit, Pi's own rows are wider than
+		// the width and Pi's full-screen view cuts them to their padding; draw only that padding, within the width.
+		const contentWidth = Math.max(1, safeWidth - this.paddingX * 2);
+		let fullLine = blankLine;
+		if (this.paddingX < safeWidth) {
+			const content = renderSingleLine(this.text, contentWidth)[0] ?? " ".repeat(contentWidth);
+			fullLine = `${" ".repeat(this.paddingX)}${content}${" ".repeat(safeWidth - this.paddingX - contentWidth)}`;
+		}
 		const lines = [
 			...Array.from({ length: this.paddingTop }, () => this.bgFn(blankLine)),
 			this.bgFn(fullLine),
