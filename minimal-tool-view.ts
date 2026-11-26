@@ -148,10 +148,10 @@ function renderSingleLine(text: string, width: number): string[] {
 	let displayed = truncateToWidth(normalized, safeWidth, "...");
 
 	if (displayed !== normalized) {
-		// Pi wraps its generated ellipsis in full SGR resets. Rewrite only that final wrapper so the
-		// ellipsis inherits the style active at the truncation point while the outer tool-row background
-		// remains intact. Preserve any earlier resets that belong to independently styled call segments.
-		displayed = displayed.replace(/\x1b\[0m(\.{1,3})\x1b\[0m$/, "$1\x1b[22;39m");
+		// Pi wraps its generated ellipsis in full SGR resets, which would also end the outer tool-row background.
+		// Rewrite only that final wrapper: the ellipsis is drawn in the normal text color, not bold, and the row
+		// background continues. Preserve any earlier resets that belong to independently styled call segments.
+		displayed = displayed.replace(/\x1b\[0m(\.{1,3})\x1b\[0m$/, "\x1b[22;39m$1");
 	}
 
 	const padding = Math.max(0, safeWidth - visibleWidth(displayed));
