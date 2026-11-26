@@ -7,9 +7,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { type ExtensionAPI, formatReadLineRange, ToolExecutionComponent, type ToolRenderers } from "@earendil-works/pi-coding-agent";
 import { type Component, getCapabilities, hyperlink, stripTerminalSequences, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 
-// Conditional MCP resource tools: the only names that get display-only renderers when not registered.
-const MCP_RESOURCE_TOOLS = ["list_mcp_resources", "list_mcp_resource_templates", "read_mcp_resource"] as const;
-const SUPPORTED_TOOL_NAMES = new Set([
+// Tools whose previews show their own selected fields. Every other tool name gets the generic preview.
+const TAILORED_TOOL_NAMES = new Set([
 	"read",
 	"bash",
 	"powershell",
@@ -20,15 +19,18 @@ const SUPPORTED_TOOL_NAMES = new Set([
 	"ls",
 	"codemode",
 	"tool_search",
-	...MCP_RESOURCE_TOOLS,
+	"list_mcp_resources",
+	"list_mcp_resource_templates",
+	"read_mcp_resource",
 ] as const);
-const MCP_RESOURCE_TOOL_NAMES: ReadonlySet<string> = new Set(MCP_RESOURCE_TOOLS);
-const GENERIC_TOOL_NAMES: ReadonlySet<string> = new Set(["tool_search", ...MCP_RESOURCE_TOOLS]);
 
 const CODEMODE_STATUSES = new Set(["running", "ok", "error", "cancelled"] as const);
 const NATIVE_RENDERER_TOUCHED = Symbol("minimal-tool-view.native-renderer-touched");
 const NATIVE_TIMING_PRIMED = Symbol("minimal-tool-view.native-timing-primed");
-const EDIT_CALL_COMPONENT = Symbol("minimal-tool-view.edit-call-component");
+const NATIVE_CALL_COMPONENT = Symbol("minimal-tool-view.native-call-component");
+const NATIVE_RESULT_COMPONENT = Symbol("minimal-tool-view.native-result-component");
+const SELF_SHELL_CALL_COMPONENT = Symbol("minimal-tool-view.self-shell-call-component");
+const PI_ROW_VIEW = Symbol("minimal-tool-view.pi-row-view");
 
 type RenderCall = NonNullable<ToolRenderers["renderCall"]>;
 type RenderResult = NonNullable<ToolRenderers["renderResult"]>;
@@ -37,7 +39,7 @@ type Theme = Parameters<RenderCall>[1];
 type RenderContext = Parameters<RenderCall>[2];
 type ToolResult = Parameters<RenderResult>[0];
 type ToolResultOptions = Parameters<RenderResult>[1];
-type SupportedToolName = Parameters<typeof SUPPORTED_TOOL_NAMES.has>[0];
+type TailoredToolName = Parameters<typeof TAILORED_TOOL_NAMES.has>[0];
 type CodemodeStatus = Parameters<typeof CODEMODE_STATUSES.has>[0];
 
 class MinimalLineComponent implements Component {
@@ -62,10 +64,14 @@ class MinimalLineComponent implements Component {
 	}
 }
 
+// Slot-local cache of the write line count, kept on the reused call component as Pi recommends for data that only one
+// slot uses. A new call component (for example after an expanded view) counts afresh.
+interface WriteLineCountCache {
+	writeLineCount: WriteLineCount | undefined;
+}
+
 // Keep distinct identities for Pi's call and result component slots.
-class MinimalCallComponent extends MinimalLineComponent {
-	// Slot-local cache of the write line count, kept on the reused call component as Pi recommends for data
-	// that only one slot uses. A new call component (for example after an expanded view) counts afresh.
+class MinimalCallComponent extends MinimalLineComponent implements WriteLineCountCache {
 	writeLineCount: WriteLineCount | undefined;
 }
 class MinimalResultComponent extends MinimalLineComponent {}
@@ -121,13 +127,15 @@ class MinimalSelfShellLineComponent implements Component {
 	}
 }
 
-class MinimalEditCallComponent extends MinimalSelfShellLineComponent {
+class MinimalSelfShellCallComponent extends MinimalSelfShellLineComponent implements WriteLineCountCache {
+	writeLineCount: WriteLineCount | undefined;
+
 	constructor() {
 		super(1, 1);
 	}
 }
 
-class MinimalEditResultComponent extends MinimalSelfShellLineComponent {
+class MinimalSelfShellResultComponent extends MinimalSelfShellLineComponent {
 	constructor() {
 		super(0, 1);
 	}
@@ -216,7 +224,7 @@ interface WriteLineCount {
 	breaks: number;
 }
 
-function countTextLines(value: string, cache: MinimalCallComponent | undefined): number {
+function countTextLines(value: string, cache: WriteLineCountCache | undefined): number {
 	if (!value) {
 		if (cache) cache.writeLineCount = undefined;
 		return 0;
@@ -326,8 +334,8 @@ function formatShellCall(args: unknown, prompt: "$" | "PS>", theme: Theme): stri
 	return `${theme.fg("toolTitle", theme.bold(`${prompt}${preview}`))}${timeoutText}`;
 }
 
-// Pi has no renderer of its own for tool_search or the MCP resource tools; its generic view shows supplied
-// arguments as JSON. Strings are cleaned into one line (quoted when requested); other supplied values keep
+// Pi's generic view, for tools without a renderer of their own such as tool_search and the MCP resource tools, shows
+// supplied arguments as JSON. Strings are cleaned into one line (quoted when requested); other supplied values keep
 // that JSON form.
 function genericArgText(value: unknown, quoteString: boolean): string {
 	if (typeof value === "string") {
@@ -374,15 +382,33 @@ function limitText(args: unknown): string {
 	return limit == null ? "" : compactKeepingEdges(String(limit));
 }
 
+function isTailoredToolName(toolName: string): toolName is TailoredToolName {
+	return TAILORED_TOOL_NAMES.has(toolName as TailoredToolName);
+}
+
+// Every other tool, as the one-line form of Pi's generic view: the tool name as called, then each supplied argument
+// in order as `key=value`. Missing, null and blank values are omitted.
+function formatGenericCall(toolName: string, args: unknown, theme: Theme): string {
+	const name = compactOneLine(toolName);
+	const entries = args == null ? [] : isRecord(args) ? Object.entries(args) : [["args", args] as const];
+	const fields = entries.flatMap(([key, value]) => {
+		const text = genericArgText(value, true);
+		return text ? [`${compactOneLine(key)}=${text}`] : [];
+	});
+	const parts = [name ? theme.fg("toolTitle", theme.bold(name)) : "", fields.length ? theme.fg("muted", fields.join(" ")) : ""];
+	return parts.filter(Boolean).join(" ");
+}
+
 // Show only supplied preview fields. Missing fields have no placeholder or inferred path; text arguments are read by
 // textValue, and values that Pi rejects follow Pi's own call lines.
 function formatCall(
-	toolName: SupportedToolName,
+	toolName: string,
 	args: unknown,
 	theme: Theme,
 	context: RenderContext,
-	callComponent?: MinimalCallComponent,
+	lineCountCache?: WriteLineCountCache,
 ): string {
+	if (!isTailoredToolName(toolName)) return formatGenericCall(toolName, args, theme);
 	if (toolName === "bash") return formatShellCall(args, "$", theme);
 	if (toolName === "powershell") return formatShellCall(args, "PS>", theme);
 	const title = theme.fg("toolTitle", theme.bold(toolName));
@@ -417,7 +443,7 @@ function formatCall(
 		case "write": {
 			const path = formatLinkedPath(filePathArg(args), theme, context);
 			const content = textValue(argValue(args, "content"));
-			const lineCount = countTextLines(content ?? "", callComponent);
+			const lineCount = countTextLines(content ?? "", lineCountCache);
 			let lineInfo = lineCount > 0 ? theme.fg("muted", ` (${lineCount} ${plural(lineCount, "line")})`) : "";
 			// Content that Pi rejects shows Pi's own marker in place of the line count.
 			if (content === null) lineInfo = ` ${theme.fg("error", "[invalid content arg - expected string]")}`;
@@ -465,7 +491,11 @@ function codemodeSummary(details: unknown, allowRunning: boolean): CodemodeSumma
 	let failed = 0;
 	let cancelled = 0;
 	for (const call of details.calls) {
-		if (!isRecord(call)) return undefined;
+		// Every call record that Pi writes has these fields. Ids are not unique: calls that have not finished share a
+		// temporary id, so every record counts.
+		if (!isRecord(call) || typeof call.id !== "string" || typeof call.name !== "string" || typeof call.args !== "string") {
+			return undefined;
+		}
 		const status = call.status;
 		if (typeof status !== "string" || !CODEMODE_STATUSES.has(status as CodemodeStatus)) return undefined;
 		if (status === "running" && !allowRunning) return undefined;
@@ -493,7 +523,7 @@ function styleStatus(options: ToolResultOptions, context: RenderContext, theme: 
 }
 
 function formatResult(
-	toolName: SupportedToolName,
+	toolName: string,
 	result: ToolResult,
 	options: ToolResultOptions,
 	theme: Theme,
@@ -531,8 +561,13 @@ function statusBackground(theme: Theme, isPartial: boolean, isError: boolean): B
 interface MinimalRendererState {
 	[NATIVE_RENDERER_TOUCHED]?: boolean;
 	[NATIVE_TIMING_PRIMED]?: boolean;
-	[EDIT_CALL_COMPONENT]?: MinimalEditCallComponent;
+	[NATIVE_CALL_COMPONENT]?: Component;
+	[NATIVE_RESULT_COMPONENT]?: Component;
+	[SELF_SHELL_CALL_COMPONENT]?: MinimalSelfShellCallComponent;
+	[PI_ROW_VIEW]?: GenericFallbackComponent;
 }
+
+type NativeSlot = typeof NATIVE_CALL_COMPONENT | typeof NATIVE_RESULT_COMPONENT;
 
 function rendererState(context: RenderContext): MinimalRendererState | undefined {
 	return isRecord(context.state) ? (context.state as MinimalRendererState) : undefined;
@@ -547,46 +582,73 @@ function setNativeRendererTouched(context: RenderContext, touched: boolean): voi
 	if (state) state[NATIVE_RENDERER_TOUCHED] = touched;
 }
 
-function contextForNative<T extends { lastComponent: Component | undefined }>(context: T): T {
-	if (
-		!(context.lastComponent instanceof MinimalLineComponent) &&
-		!(context.lastComponent instanceof MinimalSelfShellLineComponent)
-	) {
-		return context;
+function isMinimalComponent(component: Component | undefined): boolean {
+	return component instanceof MinimalLineComponent || component instanceof MinimalSelfShellLineComponent;
+}
+
+// Run a slot's downstream renderer as Pi would without this extension: with the component it returned last. Pi hands
+// each slot the component returned last for it, which after a collapsed render is this extension's own line, and none
+// after that line threw; in both cases the downstream renderer gets back the component it returned itself. Pi
+// invalidates only the components it shows, so a component kept while hidden is invalidated first. The slot keeps no
+// component until the renderer returns, so one that throws leaves it without one, as in Pi.
+function renderNative(context: RenderContext, slot: NativeSlot, render: (context: RenderContext) => Component): Component {
+	const state = rendererState(context);
+	const kept = state?.[slot];
+	if (state) delete state[slot];
+	let nativeContext = context;
+	if (context.lastComponent === undefined || isMinimalComponent(context.lastComponent)) {
+		kept?.invalidate();
+		nativeContext = { ...context, lastComponent: kept };
 	}
-	return { ...context, lastComponent: undefined };
+	const component = render(nativeContext);
+	if (state) state[slot] = component;
+	return component;
 }
 
 const EMPTY_COMPONENT: Component = { render: () => [], invalidate() {} };
 
-// The allowlisted generic tools have no specialized renderers. Compose Pi's public component to reuse
-// Pi's generic expanded argument/result formatting instead of copying private fallback helpers.
+// Pi's own views where no tool renderer exists. Compose Pi's public component to reuse Pi's generic argument/result
+// formatting instead of copying private fallback helpers. "call" and "result" are Pi's view of a slot that the tool's
+// definition leaves out; "row" is Pi's view of a call that no tool defines: one framed block with the name, the
+// arguments and the output.
 class GenericFallbackComponent implements Component {
 	private readonly view: ToolExecutionComponent;
+	private outputPad: number;
 
 	constructor(
-		readonly toolName: SupportedToolName,
-		readonly slot: "call" | "result",
+		readonly toolName: string,
+		readonly slot: "call" | "result" | "row",
 		args: unknown,
 		context: RenderContext,
 	) {
-		const renderers: ToolRenderers = { renderShell: "self" };
-		if (slot === "result") renderers.renderCall = () => EMPTY_COMPONENT;
+		let renderers: ToolRenderers | undefined;
+		if (slot !== "row") {
+			renderers = { renderShell: "self" };
+			if (slot === "result") renderers.renderCall = () => EMPTY_COMPONENT;
+		}
+		// Pi frames a call without a definition itself, with the row's padding.
+		this.outputPad = slot === "row" ? context.outputPad : 0;
 		// The public tool component uses this UI argument only to request renders; never start another TUI
 		// or access its internals. This display-only copy has no images or timers of its own and changes only
 		// while its owning row updates or draws it, so the row's own redraw always shows it. Its requests are
-		// therefore ignored: forwarding them (Pi 1.6.0 makes one from updateArgs) would make the row redraw
+		// therefore ignored: forwarding them (Pi 1.6.1 makes one from updateArgs) would make the row redraw
 		// itself from inside its own update.
 		const ui = { requestRender() {} } as ConstructorParameters<typeof ToolExecutionComponent>[5];
 		this.view = new ToolExecutionComponent(toolName, context.toolCallId, args, {
 			showImages: false,
-			outputPad: 0,
+			outputPad: this.outputPad,
 		}, renderers, ui, context.cwd);
 		this.view.setExpanded(true);
 	}
 
 	updateArgs(args: unknown): void {
 		this.view.updateArgs(args);
+	}
+
+	setOutputPad(outputPad: number): void {
+		if (this.outputPad === outputPad) return;
+		this.outputPad = outputPad;
+		this.view.setOutputPad(outputPad);
 	}
 
 	updateResult(result: ToolResult, options: ToolResultOptions, context: RenderContext): void {
@@ -611,60 +673,75 @@ class GenericFallbackComponent implements Component {
 }
 
 function genericFallback(
-	toolName: SupportedToolName,
-	slot: "call" | "result",
+	toolName: string,
+	slot: "call" | "result" | "row",
 	args: unknown,
 	context: RenderContext,
 ): GenericFallbackComponent {
 	const previous = context.lastComponent;
 	if (previous instanceof GenericFallbackComponent && previous.toolName === toolName && previous.slot === slot) {
-		// Only the call slot displays arguments. Updating a result slot's arguments would redraw its
+		// Only the call and row views display arguments. Updating a result slot's arguments would redraw its
 		// old result immediately before updateResult draws the new one.
-		if (slot === "call") previous.updateArgs(args);
+		if (slot !== "result") previous.updateArgs(args);
+		if (slot === "row") previous.setOutputPad(context.outputPad);
 		return previous;
 	}
 	// The native constructor already initializes the arguments; do not update them a second time.
 	return new GenericFallbackComponent(toolName, slot, args, context);
 }
 
-function hasCompleteRenderers(renderers: ToolRenderers): renderers is CompleteToolRenderers {
-	return typeof renderers.renderCall === "function" && typeof renderers.renderResult === "function";
-}
-
-function prepareDownstreamRenderers(
-	toolName: SupportedToolName,
-	native: ToolRenderers,
-): CompleteToolRenderers | undefined {
-	if (GENERIC_TOOL_NAMES.has(toolName)) {
-		// Do not guess how an unrelated self-framed replacement should be composed.
-		if (native.renderShell === "self") return undefined;
-		if (!native.renderCall && !native.renderResult) {
-			return {
-				...native,
-				renderCall(args, _theme, context) {
-					return genericFallback(toolName, "call", args, context);
-				},
-				renderResult(result, options, _theme, context) {
-					const component = genericFallback(toolName, "result", context.args, context);
-					component.updateResult(result, options, context);
-					return component;
-				},
-			};
-		}
+// The expanded view: the tool's own renderers, Pi's generic view for a slot without one, or, for a call that no tool
+// defines (no definition and no renderer from another extension), Pi's view of such a call.
+function prepareDownstreamRenderers(toolName: string, native: ToolRenderers | undefined): CompleteToolRenderers {
+	if (!native) {
+		return {
+			// Pi's view of such a call carries its own frame, so the row draws its own frame as well.
+			renderShell: "self",
+			renderCall(args, _theme, context) {
+				const component = genericFallback(toolName, "row", args, context);
+				const state = rendererState(context);
+				if (state) state[PI_ROW_VIEW] = component;
+				return component;
+			},
+			renderResult(result, options, _theme, context) {
+				// Pi shows the output in the same block as the call.
+				const row = rendererState(context)?.[PI_ROW_VIEW];
+				if (row instanceof GenericFallbackComponent) {
+					row.updateResult(result, options, context);
+					return EMPTY_COMPONENT;
+				}
+				// Without an expanded call, as in HTML export: Pi's generic result view.
+				const component = genericFallback(toolName, "result", context.args, context);
+				component.updateResult(result, options, context);
+				return component;
+			},
+		};
 	}
-	return hasCompleteRenderers(native) ? native : undefined;
+	return {
+		...native,
+		renderCall: native.renderCall ?? ((args, _theme, context) => genericFallback(toolName, "call", args, context)),
+		renderResult:
+			native.renderResult ??
+			((result, options, _theme, context) => {
+				const component = genericFallback(toolName, "result", context.args, context);
+				component.updateResult(result, options, context);
+				return component;
+			}),
+	};
 }
 
-export function createMinimalToolViewRenderers(toolName: SupportedToolName, native: ToolRenderers): ToolRenderers {
+export function createMinimalToolViewRenderers(toolName: string, native: ToolRenderers | undefined): ToolRenderers {
 	const downstream = prepareDownstreamRenderers(toolName, native);
-	if (!downstream) return native;
-	const selfFramedEdit = toolName === "edit" && downstream.renderShell === "self";
-	const preserveNativeTiming = toolName === "bash" || toolName === "powershell" || toolName === "codemode";
+	const selfFramed = downstream.renderShell === "self";
+	const preserveNativeTiming =
+		native !== undefined && (toolName === "bash" || toolName === "powershell" || toolName === "codemode");
 
 	return {
 		...downstream,
 		renderCall(args, theme, context) {
 			const state = rendererState(context);
+			const renderNativeCall = () =>
+				renderNative(context, NATIVE_CALL_COMPONENT, (nativeContext) => downstream.renderCall(args, theme, nativeContext));
 			if (preserveNativeTiming && state && context.executionStarted && context.isPartial && !state[NATIVE_TIMING_PRIMED]) {
 				// Initialize the native clock once, not at first expansion. The call callback records
 				// timing without starting a periodic redraw; never send hidden partial-result updates.
@@ -674,7 +751,7 @@ export function createMinimalToolViewRenderers(toolName: SupportedToolName, nati
 				setNativeRendererTouched(context, true);
 				if (!context.expanded) {
 					try {
-						downstream.renderCall(args, theme, contextForNative(context));
+						renderNativeCall();
 					} catch {
 						// An off-screen renderer failure must not hide the call. Retain the cleanup flag
 						// in case the native callback created state before throwing.
@@ -682,24 +759,26 @@ export function createMinimalToolViewRenderers(toolName: SupportedToolName, nati
 				}
 			}
 			if (context.expanded) {
-				if (selfFramedEdit) {
-					if (state) delete state[EDIT_CALL_COMPONENT];
+				if (selfFramed) {
+					if (state) delete state[SELF_SHELL_CALL_COMPONENT];
 				}
-				const component = downstream.renderCall(args, theme, contextForNative(context));
+				// Record the use first, so a renderer that throws after creating state still gets the final result.
 				setNativeRendererTouched(context, true);
-				return component;
+				return renderNativeCall();
 			}
-			if (selfFramedEdit) {
+			// A collapsed call leaves no expanded Pi row view for the result.
+			if (state) delete state[PI_ROW_VIEW];
+			if (selfFramed) {
 				const component =
-					context.lastComponent instanceof MinimalEditCallComponent
+					context.lastComponent instanceof MinimalSelfShellCallComponent
 						? context.lastComponent
-						: new MinimalEditCallComponent();
+						: new MinimalSelfShellCallComponent();
 				// Keep both margins until Pi supplies a result. Its call/result callbacks share row state;
 				// renderResult transfers the bottom margin before the components are drawn.
 				component.setBottomPadding(1);
-				if (state) state[EDIT_CALL_COMPONENT] = component;
+				if (state) state[SELF_SHELL_CALL_COMPONENT] = component;
 				component.setContent(
-					formatCall(toolName, args, theme, context),
+					formatCall(toolName, args, theme, context, component),
 					context.outputPad,
 					statusBackground(theme, context.isPartial, context.isError),
 				);
@@ -712,18 +791,22 @@ export function createMinimalToolViewRenderers(toolName: SupportedToolName, nati
 			return component;
 		},
 		renderResult(result, options, theme, context) {
+			const renderNativeResult = () =>
+				renderNative(context, NATIVE_RESULT_COMPONENT, (nativeContext) =>
+					downstream.renderResult(result, options, theme, nativeContext),
+				);
 			if (options.expanded) {
-				const component = downstream.renderResult(result, options, theme, contextForNative(context));
+				// Record first, so a renderer that throws on a partial result still gets the final one.
 				setNativeRendererTouched(context, options.isPartial && !context.isError);
-				return component;
+				return renderNativeResult();
 			}
 
 			// Some native renderers keep transient state while expanded (for example, a live shell timer).
-			// If the row is collapsed before the final result arrives, forward that final result off-screen so
-			// the native renderer can release its own transient resources.
+			// If the row is collapsed before the final result arrives, forward that final result off-screen,
+			// with the result component the renderer returned last, so it can release its own transient resources.
 			if (!options.isPartial && nativeRendererWasTouched(context)) {
 				try {
-					downstream.renderResult(result, options, theme, contextForNative(context));
+					renderNativeResult();
 				} catch {
 					// Cleanup delegation must never replace the minimal result with a renderer failure.
 				} finally {
@@ -732,17 +815,17 @@ export function createMinimalToolViewRenderers(toolName: SupportedToolName, nati
 			}
 
 			const resultText = formatResult(toolName, result, options, theme, context);
-			if (selfFramedEdit) {
+			if (selfFramed) {
 				const state = rendererState(context);
 				if (state) {
-					const call = state[EDIT_CALL_COMPONENT];
-					if (call instanceof MinimalEditCallComponent) call.setBottomPadding(0);
-					delete state[EDIT_CALL_COMPONENT];
+					const call = state[SELF_SHELL_CALL_COMPONENT];
+					if (call instanceof MinimalSelfShellCallComponent) call.setBottomPadding(0);
+					delete state[SELF_SHELL_CALL_COMPONENT];
 				}
 				const component =
-					context.lastComponent instanceof MinimalEditResultComponent
+					context.lastComponent instanceof MinimalSelfShellResultComponent
 						? context.lastComponent
-						: new MinimalEditResultComponent();
+						: new MinimalSelfShellResultComponent();
 				component.setContent(
 					resultText,
 					context.outputPad,
@@ -760,11 +843,6 @@ export function createMinimalToolViewRenderers(toolName: SupportedToolName, nati
 }
 
 export default function minimalToolView(pi: ExtensionAPI): void {
-	pi.registerToolRenderer((toolName, next) => {
-		const native = next();
-		if (!SUPPORTED_TOOL_NAMES.has(toolName as SupportedToolName)) return native;
-		// Saved MCP resource calls remain displayable without reconnecting or enabling their tools.
-		if (!native && !MCP_RESOURCE_TOOL_NAMES.has(toolName)) return native;
-		return createMinimalToolViewRenderers(toolName as SupportedToolName, native ?? {});
-	});
+	// Every tool name, including calls of tools that are not registered, such as calls in saved sessions.
+	pi.registerToolRenderer((toolName, next) => createMinimalToolViewRenderers(toolName, next()));
 }
