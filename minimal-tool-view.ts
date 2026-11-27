@@ -42,47 +42,35 @@ type ToolResultOptions = Parameters<RenderResult>[1];
 type TailoredToolName = Parameters<typeof TAILORED_TOOL_NAMES.has>[0];
 type CodemodeStatus = Parameters<typeof CODEMODE_STATUSES.has>[0];
 
+// A collapsed line holds only the text it shows and draws it again at every render; nothing drawn or counted is kept.
 class MinimalLineComponent implements Component {
 	private text = "";
-	// Retain only the latest rendered width; setters and explicit invalidation release it.
-	private cache: { width: number; lines: string[] } | undefined;
 
 	setText(text: string): void {
-		if (this.text !== text) this.invalidate();
 		this.text = text;
 	}
 
 	invalidate(): void {
-		this.cache = undefined;
+		// Nothing is kept between renders.
 	}
 
 	render(width: number): string[] {
-		if (this.cache && this.cache.width === width) return this.cache.lines;
-		const lines = renderSingleLine(this.text, width);
-		this.cache = { width, lines };
-		return lines;
+		return renderSingleLine(this.text, width);
 	}
 }
 
-// Slot-local cache of the write line count, kept on the reused call component as Pi recommends for data that only one
-// slot uses. A new call component (for example after an expanded view) counts afresh.
-interface WriteLineCountCache {
-	writeLineCount: WriteLineCount | undefined;
-}
-
 // Keep distinct identities for Pi's call and result component slots.
-class MinimalCallComponent extends MinimalLineComponent implements WriteLineCountCache {
-	writeLineCount: WriteLineCount | undefined;
-}
+class MinimalCallComponent extends MinimalLineComponent {}
 class MinimalResultComponent extends MinimalLineComponent {}
 
 type BackgroundFn = (text: string) => string;
 
+// A collapsed row in its own frame holds only what it shows (its text, padding and status background) and draws it
+// again at every render; nothing drawn is kept.
 class MinimalSelfShellLineComponent implements Component {
 	private text = "";
 	private paddingX = 0;
 	private bgFn: BackgroundFn = (text) => text;
-	private cache: { width: number; bgSample: string; lines: string[] } | undefined;
 
 	constructor(
 		private readonly paddingTop: number,
@@ -90,27 +78,21 @@ class MinimalSelfShellLineComponent implements Component {
 	) {}
 
 	setBottomPadding(padding: 0 | 1): void {
-		if (this.paddingBottom !== padding) this.invalidate();
 		this.paddingBottom = padding;
 	}
 
 	setContent(text: string, outputPad: number, bgFn: BackgroundFn): void {
-		const paddingX = Number.isFinite(outputPad) ? Math.max(0, Math.floor(outputPad)) : 0;
-		if (this.text !== text || this.paddingX !== paddingX) this.invalidate();
 		this.text = text;
-		this.paddingX = paddingX;
+		this.paddingX = Number.isFinite(outputPad) ? Math.max(0, Math.floor(outputPad)) : 0;
 		this.bgFn = bgFn;
 	}
 
 	invalidate(): void {
-		this.cache = undefined;
+		// Nothing is kept between renders.
 	}
 
 	render(width: number): string[] {
 		if (!this.text || !Number.isFinite(width) || width <= 0) return [];
-		// Like Pi's Box, observe theme output rather than the background callback's identity.
-		const bgSample = this.bgFn("test");
-		if (this.cache && this.cache.width === width && this.cache.bgSample === bgSample) return this.cache.lines;
 		const safeWidth = Math.floor(width);
 		const blankLine = " ".repeat(safeWidth);
 		// Frame the line as Pi's Box frames other rows: the left padding stays, the content keeps at least one column,
@@ -122,19 +104,15 @@ class MinimalSelfShellLineComponent implements Component {
 			const content = renderSingleLine(this.text, contentWidth)[0] ?? " ".repeat(contentWidth);
 			fullLine = `${" ".repeat(this.paddingX)}${content}${" ".repeat(safeWidth - this.paddingX - contentWidth)}`;
 		}
-		const lines = [
+		return [
 			...Array.from({ length: this.paddingTop }, () => this.bgFn(blankLine)),
 			this.bgFn(fullLine),
 			...Array.from({ length: this.paddingBottom }, () => this.bgFn(blankLine)),
 		];
-		this.cache = { width, bgSample, lines };
-		return lines;
 	}
 }
 
-class MinimalSelfShellCallComponent extends MinimalSelfShellLineComponent implements WriteLineCountCache {
-	writeLineCount: WriteLineCount | undefined;
-
+class MinimalSelfShellCallComponent extends MinimalSelfShellLineComponent {
 	constructor() {
 		super(1, 1);
 	}
@@ -224,36 +202,18 @@ function compactKeepingEdges(value: string): string {
 	return text.trim() ? text : "";
 }
 
-interface WriteLineCount {
-	content: string;
-	breaks: number;
-}
-
-function countTextLines(value: string, cache: WriteLineCountCache | undefined): number {
-	if (!value) {
-		if (cache) cache.writeLineCount = undefined;
-		return 0;
-	}
-
-	const previous = cache?.writeLineCount;
+// Count the lines of the whole content at every update: CR, LF and CRLF each end a line, and text after the last line
+// ending is a line too.
+function countTextLines(value: string): number {
+	if (!value) return 0;
 	const last = value.charCodeAt(value.length - 1);
-	const finalLine = last === 10 || last === 13 ? 0 : 1;
-	if (previous?.content === value) return previous.breaks + finalLine;
-	let breaks = 0;
-	let start = 0;
-	// Compare the entire prefix, not just lengths. Replacements and shrinking inputs must recount.
-	// Retain only the current immutable string reference and its break count for this call component.
-	if (previous && value.length > previous.content.length && value.slice(0, previous.content.length) === previous.content) {
-		breaks = previous.breaks;
-		start = previous.content.length;
-	}
-	for (let i = start; i < value.length; i++) {
+	let lines = last === 10 || last === 13 ? 0 : 1;
+	for (let i = 0; i < value.length; i++) {
 		const code = value.charCodeAt(i);
-		// Looking one code unit back also handles CRLF split across two argument updates.
-		if (code === 13 || (code === 10 && (i === 0 || value.charCodeAt(i - 1) !== 13))) breaks++;
+		// An LF right after a CR belongs to the same line ending.
+		if (code === 13 || (code === 10 && (i === 0 || value.charCodeAt(i - 1) !== 13))) lines++;
 	}
-	if (cache) cache.writeLineCount = { content: value, breaks };
-	return breaks + finalLine;
+	return lines;
 }
 
 // Match Pi's native link-path normalization without probing the filesystem or importing private helpers.
@@ -411,7 +371,6 @@ function formatCall(
 	args: unknown,
 	theme: Theme,
 	context: RenderContext,
-	lineCountCache?: WriteLineCountCache,
 ): string {
 	if (!isTailoredToolName(toolName)) return formatGenericCall(toolName, args, theme);
 	if (toolName === "bash") return formatShellCall(args, "$", theme);
@@ -448,7 +407,7 @@ function formatCall(
 		case "write": {
 			const path = formatLinkedPath(filePathArg(args), theme, context);
 			const content = textValue(argValue(args, "content"));
-			const lineCount = countTextLines(content ?? "", lineCountCache);
+			const lineCount = countTextLines(content ?? "");
 			let lineInfo = lineCount > 0 ? theme.fg("muted", ` (${lineCount} ${plural(lineCount, "line")})`) : "";
 			// Content that Pi rejects shows Pi's own marker in place of the line count.
 			if (content === null) lineInfo = ` ${theme.fg("error", "[invalid content arg - expected string]")}`;
@@ -783,7 +742,7 @@ export function createMinimalToolViewRenderers(toolName: string, native: ToolRen
 				component.setBottomPadding(1);
 				if (state) state[SELF_SHELL_CALL_COMPONENT] = component;
 				component.setContent(
-					formatCall(toolName, args, theme, context, component),
+					formatCall(toolName, args, theme, context),
 					context.outputPad,
 					statusBackground(theme, context.isPartial, context.isError),
 				);
@@ -792,7 +751,7 @@ export function createMinimalToolViewRenderers(toolName: string, native: ToolRen
 
 			const component =
 				context.lastComponent instanceof MinimalCallComponent ? context.lastComponent : new MinimalCallComponent();
-			component.setText(formatCall(toolName, args, theme, context, component));
+			component.setText(formatCall(toolName, args, theme, context));
 			return component;
 		},
 		renderResult(result, options, theme, context) {
