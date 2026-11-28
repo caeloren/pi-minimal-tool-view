@@ -595,7 +595,7 @@ class GenericFallbackComponent implements Component {
 		// The public tool component uses this UI argument only to request renders; never start another TUI
 		// or access its internals. This display-only copy has no images or timers of its own and changes only
 		// while its owning row updates or draws it, so the row's own redraw always shows it. Its requests are
-		// therefore ignored: forwarding them (Pi 1.6.1 makes one from updateArgs) would make the row redraw
+		// therefore ignored: forwarding them (Pi 1.7.0 makes one from updateArgs) would make the row redraw
 		// itself from inside its own update.
 		const ui = { requestRender() {} } as ConstructorParameters<typeof ToolExecutionComponent>[5];
 		this.view = new ToolExecutionComponent(toolName, context.toolCallId, args, {

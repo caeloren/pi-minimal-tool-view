@@ -4,8 +4,8 @@
 
 `@caeloren/pi-minimal-tool-view` provides compact collapsed views for Pi Agent tool calls while preserving Pi's downstream, normally native, expanded views.
 
-Version: **0.5.5**  
-Requires **Pi Agent 1.6.1 or later**.
+Version: **0.5.6**  
+Requires **Pi Agent 1.7.0 or later**.
 
 Every tool call is minimized: Pi's built-in tools, tools from other extensions and MCP servers, and calls of tools Pi cannot find. These tool names have previews of their own fields:
 
@@ -147,6 +147,7 @@ pi uninstall git:github.com/caeloren/pi-minimal-tool-view
 ## Notes and limitations
 
 - Every tool name is minimized, regardless of how the tool is discovered, including tools loaded by `tool_search`. A third-party tool using one of the thirteen names above gets that name's preview. An extension that Pi loads before this package and that draws a tool's calls itself, without passing them on to later extensions, keeps its own view for that tool.
+- With `-e builtin:mcp`, Pi loads its MCP extension before installed packages such as this one. MCP calls that have no tool definition, such as calls in saved sessions whose server is not connected, are then shown as calls of a tool Pi cannot find: collapsed rows are unchanged, while expanded rows show Pi's block with the tool name, the arguments, and the output instead of Pi's MCP view, and HTML exports show them as they show such calls. By default, Pi loads its MCP extension after this package, and the MCP view is kept.
 - Tool calls made inside Codemode are not separate rows; they appear only in Codemode's expanded view.
 - User-entered `!command` and `!!command`, ordinary dollar-prefixed text, code blocks, and thinking content are not Bash tool calls and are not modified.
 - Collapsed rows deliberately omit live elapsed displays and do not start periodic timers. Expanded timing and any associated redraw timer belong to the downstream renderer; final minimal summaries use Pi's recorded duration. Pi also does not expose a distinct top-level cancellation flag, so a cancellation reported as an error appears as `failed`.
